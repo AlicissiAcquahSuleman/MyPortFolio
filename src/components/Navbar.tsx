@@ -54,11 +54,11 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
             <div>
               <span className="font-bold text-white text-base tracking-tight flex items-center gap-1.5">
-                {portfolioData.profile?.full_name || 'Cisse Acquah'}
+                SANA&apos;A TECHNOLOGY
                 <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" title="Available for hire"></span>
               </span>
               <span className="text-[11px] font-mono text-blue-400 block -mt-0.5">
-                Software Engineer
+                Software Engineering Powers
               </span>
             </div>
           </a>

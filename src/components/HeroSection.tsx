@@ -44,16 +44,16 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
             <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-slate-900/90 border border-slate-700/80 text-xs font-medium text-slate-300 shadow-inner">
               <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
               <span className="w-2 h-2 rounded-full bg-emerald-400 -ml-4.5" />
-              <span>Available for Senior Engineering Roles &amp; Contracts</span>
+              <span>Available for Engineering Roles &amp; Solid Contracts</span>
             </div>
 
             {/* Main Title & Headline */}
             <div>
               <p className="text-sm font-semibold tracking-wider uppercase text-blue-400 mb-2">
-                Hello, I am {profile?.full_name || 'Cisse Acquah'}
+                Hi, am Alicissi, SANA&apos;A TECH. Software Engineer
               </p>
               <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-white tracking-tight leading-[1.12]">
-                {settings?.hero_headline || 'Engineering Resilient, Scalable & Clean Software Systems'}
+                {settings?.hero_headline || 'Engineering Intelligent, Scalable & Reliable Software Solutions'}
               </h1>
             </div>
 

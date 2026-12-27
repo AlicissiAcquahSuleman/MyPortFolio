@@ -66,12 +66,12 @@ export async function runSeedIfEmpty(): Promise<void> {
       meta_description:
         'Personal portfolio and technical showcase of Cisse Acquah - Senior Software Engineer specialising in Python, Django, React, PostgreSQL, and Scalable Backend Systems.',
       whatsapp_number: '+233244762558',
-      hero_headline: 'Engineering Resilient, Scalable & Clean Software Systems',
+      hero_headline: 'Engineering Intelligent, Scalable & Reliable Software Solutions',
       hero_subheadline:
         'Specialised in Python/Django backend architecture, robust relational database design, and modern high-performance web applications.',
       visitor_count: 142,
       ai_assistant_enabled: 1,
-      ai_assistant_name: 'DevBot',
+      ai_assistant_name: 'P.R-Bot',
       ai_welcome_message:
         "Hello! How can I assist you with Cisse Acquah's software projects or career credentials?",
     })

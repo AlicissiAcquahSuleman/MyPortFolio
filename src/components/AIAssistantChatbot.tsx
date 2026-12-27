@@ -228,7 +228,7 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
   const [hasUnread, setHasUnread] = useState<boolean>(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const assistantName = settings?.ai_assistant_name || 'Cisse_PR-Bot';
+  const assistantName = settings?.ai_assistant_name || 'P.R-Bot';
   const isEnabled = settings?.ai_assistant_enabled !== undefined ? Number(settings.ai_assistant_enabled) === 1 : true;
   const welcomeMessage = settings?.ai_welcome_message || `Hello! I am ${assistantName}, Cisse's AI Personal Relation Assistant. Ask me anything about Cisse's software development projects, Django expertise, technical skills, services, or career background!`;
 
@@ -391,7 +391,7 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
             </span>
           </div>
           <div className="text-left hidden sm:block">
-            <p className="text-xs font-semibold leading-tight tracking-wider uppercase opacity-90">Ask AI</p>
+            <p className="text-xs font-semibold leading-tight tracking-wider uppercase opacity-90">Sana&apos;a AI</p>
             <p className="text-sm font-bold tracking-tight">{assistantName}</p>
           </div>
           <Sparkles className="w-4 h-4 text-amber-300 hidden sm:inline" />
