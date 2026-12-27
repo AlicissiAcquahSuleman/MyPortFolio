@@ -18,10 +18,10 @@ export const ExperienceSection: React.FC<ExperienceSectionProps> = ({ portfolioD
             <i className="bi bi-clock-history"></i> Career Path
           </div>
           <h2 className="text-3xl sm:text-4xl font-extrabold text-white tracking-tight">
-            Work Experience &amp; Milestones
+            Work Experience &amp; Professional Milestones
           </h2>
           <p className="text-slate-400 text-sm sm:text-base leading-relaxed">
-            A chronological timeline of engineering responsibilities, production deployments, and leadership impacts.
+            A chronological overview of my professional experience, technical responsibilities, software development projects, and continuous growth in the field of Information Technology and Software Engineering.
           </p>
         </div>
 
@@ -73,13 +73,28 @@ export const ExperienceSection: React.FC<ExperienceSectionProps> = ({ portfolioD
 
                   {/* Key Impact / Accomplishments */}
                   {item.accomplishments && (
-                    <div className="p-3.5 rounded-xl bg-blue-950/20 border border-blue-500/20 text-xs text-slate-300 space-y-1">
+                    <div className="p-3.5 rounded-xl bg-blue-950/20 border border-blue-500/20 text-xs text-slate-300 space-y-1.5">
                       <span className="font-bold text-blue-400 uppercase tracking-wider text-[10px] flex items-center gap-1">
-                        <i className="bi bi-trophy-fill text-yellow-400"></i> Key Achievements:
+                        <i className="bi bi-trophy-fill text-yellow-400"></i>
+                        {item.job_title.includes('Diploma') || item.job_title.includes('Bachelor')
+                          ? 'Key Academic Milestones:'
+                          : 'Key Contributions & Achievements:'}
                       </span>
-                      <p className="leading-relaxed">
-                        {item.accomplishments}
-                      </p>
+                      {item.accomplishments.includes('\n') ? (
+                        <ul className="list-disc list-inside space-y-1 leading-relaxed text-slate-300">
+                          {item.accomplishments
+                            .split('\n')
+                            .map((line) => line.replace(/^[-•*]\s*/, '').trim())
+                            .filter(Boolean)
+                            .map((point, idx) => (
+                              <li key={idx}>{point}</li>
+                            ))}
+                        </ul>
+                      ) : (
+                        <p className="leading-relaxed">
+                          {item.accomplishments}
+                        </p>
+                      )}
                     </div>
                   )}
 
