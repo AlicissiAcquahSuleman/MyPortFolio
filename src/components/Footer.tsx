@@ -34,7 +34,7 @@ export const Footer: React.FC<FooterProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400 max-w-sm leading-relaxed">
-              {profile?.professional_title} specialising in Python/Django backend systems, SQLite/PostgreSQL architecture, and reactive web applications.
+              Software Engineer &amp; Full-Stack Architect specialising in Python | Django | Flask backend systems, SQLite/PostgreSQL architecture, reactive web applications and Mobile App Development.
             </p>
           </div>
 
