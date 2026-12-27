@@ -2,6 +2,209 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Bot, X, Send, Sparkles, User, RefreshCw, ChevronDown, ExternalLink, FileText, Mail, MessageSquare } from 'lucide-react';
 import { ChatMessage, WebsiteSettings } from '../types';
 
+interface FormattedChatMessageProps {
+  content: string;
+  isUser: boolean;
+}
+
+const renderInlineTokens = (text: string, isUser: boolean): React.ReactNode[] => {
+  const tokenRegex =
+    /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|\[[^\]]+\]\(mailto:[^\s)]+\)|https?:\/\/[^\s)]+|\*[^*\n]+\*)/g;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyCounter = 0;
+
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+
+    const token = match[0];
+    const key = `tok-${keyCounter++}`;
+
+    if (token.startsWith('**') && token.endsWith('**')) {
+      parts.push(
+        <strong key={key} className={isUser ? 'font-bold text-white' : 'font-semibold text-slate-900'}>
+          {token.slice(2, -2)}
+        </strong>
+      );
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      parts.push(
+        <code
+          key={key}
+          className={`px-1.5 py-0.5 rounded text-[12px] font-mono ${
+            isUser ? 'bg-blue-700/70 text-blue-50' : 'bg-slate-100 text-indigo-700 border border-slate-200'
+          }`}
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (token.startsWith('[')) {
+      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (linkMatch) {
+        const [, label, href] = linkMatch;
+        const isMailto = href.startsWith('mailto:');
+        parts.push(
+          <a
+            key={key}
+            href={href}
+            target={isMailto ? undefined : '_blank'}
+            rel={isMailto ? undefined : 'noopener noreferrer'}
+            className={`inline-flex items-center gap-1 font-medium underline underline-offset-2 transition-colors ${
+              isUser
+                ? 'text-blue-100 hover:text-white'
+                : 'text-blue-600 hover:text-blue-800'
+            }`}
+          >
+            <span>{label}</span>
+            {!isMailto && <ExternalLink className="w-3 h-3 inline shrink-0" />}
+          </a>
+        );
+      } else {
+        parts.push(token);
+      }
+    } else if (token.startsWith('http://') || token.startsWith('https://')) {
+      const cleanUrl = token.replace(/[.,;!?]+$/, '');
+      const trailing = token.slice(cleanUrl.length);
+      parts.push(
+        <React.Fragment key={key}>
+          <a
+            href={cleanUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`underline underline-offset-2 break-all ${
+              isUser ? 'text-blue-100 hover:text-white' : 'text-blue-600 hover:text-blue-800'
+            }`}
+          >
+            {cleanUrl}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    } else if (token.startsWith('*') && token.endsWith('*')) {
+      parts.push(
+        <em key={key} className="italic opacity-90">
+          {token.slice(1, -1)}
+        </em>
+      );
+    }
+
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+
+  return parts;
+};
+
+const FormattedChatMessage: React.FC<FormattedChatMessageProps> = ({ content, isUser }) => {
+  if (isUser) {
+    return <p className="whitespace-pre-line leading-relaxed text-[13.5px]">{content}</p>;
+  }
+
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let listItems: { text: string; ordered: boolean; num?: string; indent: boolean }[] = [];
+
+  const flushList = (keyPrefix: string) => {
+    if (listItems.length === 0) return;
+    blocks.push(
+      <ul key={keyPrefix} className="space-y-1.5 my-1.5">
+        {listItems.map((item, idx) => (
+          <li
+            key={`${keyPrefix}-${idx}`}
+            className={`flex items-start gap-2 text-[13px] leading-relaxed text-slate-700 ${
+              item.indent ? 'ml-4' : ''
+            }`}
+          >
+            {item.ordered ? (
+              <span className="shrink-0 font-bold text-blue-600 text-[12px] mt-0.5 min-w-[16px]">
+                {item.num}.
+              </span>
+            ) : (
+              <span
+                className={`shrink-0 rounded-full mt-2 ${
+                  item.indent ? 'w-1.5 h-1.5 bg-slate-400' : 'w-1.5 h-1.5 bg-blue-500'
+                }`}
+              />
+            )}
+            <span className="flex-1">{renderInlineTokens(item.text, false)}</span>
+          </li>
+        ))}
+      </ul>
+    );
+    listItems = [];
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      flushList(`list-${idx}`);
+      return;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushList(`list-${idx}`);
+      blocks.push(<hr key={`hr-${idx}`} className="my-2.5 border-slate-200/80" />);
+      return;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList(`list-${idx}`);
+      const level = headingMatch[1].length;
+      const headingText = headingMatch[2];
+      blocks.push(
+        <div
+          key={`h-${idx}`}
+          className={`font-bold text-slate-900 tracking-tight ${
+            level <= 2 ? 'text-[14px] mt-2.5 mb-1' : 'text-[13.5px] mt-2 mb-1 text-blue-950'
+          }`}
+        >
+          {renderInlineTokens(headingText, false)}
+        </div>
+      );
+      return;
+    }
+
+    const bulletMatch = rawLine.match(/^(\s*)[*•-]\s+(.+)$/);
+    if (bulletMatch) {
+      listItems.push({
+        text: bulletMatch[2],
+        ordered: false,
+        indent: bulletMatch[1].length >= 2,
+      });
+      return;
+    }
+
+    const orderedMatch = rawLine.match(/^(\s*)(\d+)\.\s+(.+)$/);
+    if (orderedMatch) {
+      listItems.push({
+        text: orderedMatch[3],
+        ordered: true,
+        num: orderedMatch[2],
+        indent: orderedMatch[1].length >= 2,
+      });
+      return;
+    }
+
+    flushList(`list-${idx}`);
+    blocks.push(
+      <p key={`p-${idx}`} className="text-[13.5px] leading-relaxed text-slate-700">
+        {renderInlineTokens(trimmed, false)}
+      </p>
+    );
+  });
+
+  flushList('list-end');
+
+  return <div className="space-y-1.5">{blocks}</div>;
+};
+
 interface AIAssistantChatbotProps {
   settings?: WebsiteSettings;
   onOpenCVModal?: () => void;
@@ -25,9 +228,9 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
   const [hasUnread, setHasUnread] = useState<boolean>(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const assistantName = settings?.ai_assistant_name || 'DevBot';
+  const assistantName = settings?.ai_assistant_name || 'Cisse_PR-Bot';
   const isEnabled = settings?.ai_assistant_enabled !== undefined ? Number(settings.ai_assistant_enabled) === 1 : true;
-  const welcomeMessage = settings?.ai_welcome_message || `Hello! I am ${assistantName}, Cisse's AI Portfolio Assistant. Ask me anything about Cisse's software development projects, Django expertise, technical skills, services, or career background!`;
+  const welcomeMessage = settings?.ai_welcome_message || `Hello! I am ${assistantName}, Cisse's AI Personal Relation Assistant. Ask me anything about Cisse's software development projects, Django expertise, technical skills, services, or career background!`;
 
   // Initialize with welcome message
   useEffect(() => {
@@ -201,7 +404,7 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
           className={`bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col transition-all duration-300 ${
             isMinimized
               ? 'w-80 h-16'
-              : 'w-[92vw] sm:w-[420px] h-[580px] max-h-[85vh]'
+              : 'w-[92vw] sm:w-[440px] h-[590px] max-h-[85vh]'
           }`}
         >
           {/* Header */}
@@ -261,7 +464,7 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
                       msg.role === 'user' ? 'items-end' : 'items-start'
                     }`}
                   >
-                    <div className="flex items-end gap-2 max-w-[85%]">
+                    <div className="flex items-end gap-2 max-w-[88%]">
                       {msg.role === 'assistant' && (
                         <div className="w-7 h-7 rounded-full bg-blue-100 border border-blue-200 text-blue-700 flex items-center justify-center shrink-0 mb-1">
                           <Bot className="w-4 h-4" />
@@ -275,11 +478,9 @@ export const AIAssistantChatbot: React.FC<AIAssistantChatbotProps> = ({
                             : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-xs'
                         }`}
                       >
-                        <p className="whitespace-pre-line leading-relaxed text-[13.5px]">
-                          {msg.content}
-                        </p>
+                        <FormattedChatMessage content={msg.content} isUser={msg.role === 'user'} />
                         <span
-                          className={`text-[10px] mt-1 block ${
+                          className={`text-[10px] mt-1.5 block ${
                             msg.role === 'user' ? 'text-blue-100 text-right' : 'text-slate-400'
                           }`}
                         >

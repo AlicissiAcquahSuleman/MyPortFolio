@@ -102,7 +102,7 @@ export const ExperienceSection: React.FC<ExperienceSectionProps> = ({ portfolioD
               Explore Academic Qualifications &amp; University Honors
             </h4>
             <p className="text-xs text-slate-400 max-w-xl mx-auto">
-              Formal computer science foundations, accredited degrees from University of Oxford and Imperial College London.
+              Formal computer science foundations and accredited qualifications from Accra Technical University (ATU).
             </p>
             <div className="pt-2">
               <a

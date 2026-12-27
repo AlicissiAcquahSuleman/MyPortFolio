@@ -34,7 +34,7 @@ export default function App() {
   // Fetch portfolio data
   const loadPortfolioData = async () => {
     try {
-      const res = await fetch('/api/portfolio');
+      const res = await fetch(`/api/portfolio?t=${Date.now()}`, { cache: 'no-store' });
       if (!res.ok) throw new Error('Failed to load portfolio database');
       const data: PortfolioData = await res.json();
       setPortfolioData(data);
@@ -77,8 +77,8 @@ export default function App() {
           <i className="bi bi-terminal-fill"></i>
         </div>
         <div className="text-center space-y-1">
-          <h2 className="text-lg font-bold text-white tracking-wide">Initializing Portfolio Engine</h2>
-          <p className="text-xs font-mono text-slate-500">Connecting to SQLite &amp; Loading Models...</p>
+          <h2 className="text-lg font-bold text-white tracking-wide">Loading Portfolio</h2>
+          <p className="text-xs font-mono text-slate-500">Preparing projects and credentials...</p>
         </div>
       </div>
     );

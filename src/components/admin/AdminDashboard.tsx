@@ -1,11 +1,14 @@
 import React, { useState, useEffect } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { auth, signInWithGoogle, logOut, authFetch, ADMIN_EMAIL } from '../../lib/firebase';
+import { compressImageToDataUrl } from '../../lib/imageCompress';
 import { PortfolioData, AdminStats, Project, Skill, Service, WorkExperience, Education, SocialMedia } from '../../types';
 
 interface AdminDashboardProps {
   isOpen: boolean;
   onClose: () => void;
   portfolioData: PortfolioData;
-  onRefreshData: () => void;
+  onRefreshData: () => void | Promise<void>;
   initialTab?: AdminTab;
 }
 
@@ -31,9 +34,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefreshData,
   initialTab = 'overview',
 }) => {
-  const [authToken, setAuthToken] = useState<string | null>(() => localStorage.getItem('dev_admin_token'));
-  const [usernameInput, setUsernameInput] = useState('admin');
-  const [passwordInput, setPasswordInput] = useState('admin123');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isAuthorizedAdmin, setIsAuthorizedAdmin] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -45,40 +48,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [initialTab, isOpen]);
 
-  // Centralized authenticated fetch with automatic 401 expiration handling
+  // Listen to Firebase Google Sign-In state and verify owner access with backend
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setIsAuthorizedAdmin(false);
+        setAuthChecking(false);
+        return;
+      }
+      try {
+        const res = await authFetch('/api/admin/me');
+        if (res.ok) {
+          setIsAuthorizedAdmin(true);
+          setLoginError('');
+        } else {
+          const data = await res.json().catch(() => ({}));
+          setIsAuthorizedAdmin(false);
+          setLoginError(data.error || `Signed in account is not authorized. Please use ${ADMIN_EMAIL}.`);
+        }
+      } catch {
+        setIsAuthorizedAdmin(false);
+      } finally {
+        setAuthChecking(false);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Centralized authenticated fetch using short-lived Firebase ID tokens
   const authenticatedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const token = authToken || localStorage.getItem('dev_admin_token');
-    const headers = new Headers(init?.headers);
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
+    let response = await authFetch(input, init);
+    if (response.status === 401 && auth.currentUser) {
+      try {
+        const refreshedToken = await auth.currentUser.getIdToken(true);
+        const headers = new Headers(init?.headers);
+        headers.set('Authorization', `Bearer ${refreshedToken}`);
+        if (typeof init?.body === 'string' && !headers.has('Content-Type')) {
+          headers.set('Content-Type', 'application/json');
+        }
+        response = await fetch(input, { ...init, headers });
+      } catch {
+        // Fall through to normal unauthorized handling below
+      }
     }
-    const response = await fetch(input, { ...init, headers });
-    if (response.status === 401) {
-      console.warn('Unauthorized request detected. Clearing stale admin session.');
-      setAuthToken(null);
-      localStorage.removeItem('dev_admin_token');
-      showNotification('Admin session expired or required. Please log in with admin / admin123.', true);
+    if (response.status === 401 || response.status === 403) {
+      const data = await response.clone().json().catch(() => ({}));
+      const msg = data.error || 'Admin session expired. Please sign in with Google.';
+      setLoginError(msg);
+      showNotification(msg, true);
+      setIsAuthorizedAdmin(false);
     }
     return response;
   };
-
-  // Validate authentication whenever the dashboard opens
-  useEffect(() => {
-    if (isOpen && authToken) {
-      fetch('/api/admin/check-auth', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      })
-        .then((res) => {
-          if (!res.ok) {
-            console.warn('Admin token check failed. Clearing stale credentials.');
-            setAuthToken(null);
-            localStorage.removeItem('dev_admin_token');
-            setLoginError('Your previous session expired. Please sign in below.');
-          }
-        })
-        .catch(() => {});
-    }
-  }, [isOpen, authToken]);
 
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
@@ -91,7 +113,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     whatsapp_number: portfolioData.settings?.whatsapp_number || '',
     hero_headline: portfolioData.settings?.hero_headline || '',
     hero_subheadline: portfolioData.settings?.hero_subheadline || '',
-    admin_password: '',
     ai_assistant_enabled: portfolioData.settings?.ai_assistant_enabled !== undefined ? Number(portfolioData.settings.ai_assistant_enabled) === 1 : true,
     ai_assistant_name: portfolioData.settings?.ai_assistant_name || 'DevBot',
     ai_welcome_message: portfolioData.settings?.ai_welcome_message || "Hello! I am Cisse's AI Portfolio Assistant. How can I help you today?",
@@ -123,6 +144,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [editingService, setEditingService] = useState<Partial<Service> | null>(null);
   // Experience Modal State
   const [editingExp, setEditingExp] = useState<Partial<WorkExperience> | null>(null);
+  const [savingExp, setSavingExp] = useState(false);
+  const [expFormError, setExpFormError] = useState('');
+  const expFormRef = React.useRef<HTMLFormElement | null>(null);
   // Education Modal State
   const [editingEdu, setEditingEdu] = useState<Partial<Education> | null>(null);
   // Social Media Modal State
@@ -134,7 +158,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
   const [showUrlFallback, setShowUrlFallback] = useState(false);
 
-  const processProfilePhotoFile = (file: File) => {
+  const processProfilePhotoFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
       showNotification('Please select a valid image file (PNG, JPG, WEBP, GIF).', true);
       return;
@@ -145,41 +169,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
 
     setUploadingImage(true);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const base64 = reader.result as string;
-        // Preview immediately
-        setProfileForm((prev) => ({ ...prev, profile_image: base64 }));
+    try {
+      const compressed = await compressImageToDataUrl(file, {
+        maxWidth: 800,
+        maxHeight: 800,
+        maxBytes: 180 * 1024,
+      });
+      setProfileForm((prev) => ({ ...prev, profile_image: compressed }));
 
-        const res = await authenticatedFetch('/api/admin/upload-profile-image', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            imageBase64: base64,
-            filename: file.name,
-          }),
-        });
+      const res = await authenticatedFetch('/api/admin/upload-profile-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: compressed,
+          filename: file.name,
+        }),
+      });
 
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || 'Failed to upload profile picture');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to upload profile picture');
 
-        setProfileForm((prev) => ({ ...prev, profile_image: data.imageUrl }));
-        showNotification('Profile picture uploaded and saved successfully!');
-        onRefreshData();
-      } catch (err: any) {
-        showNotification(err.message || 'Image upload failed', true);
-      } finally {
-        setUploadingImage(false);
-      }
-    };
-    reader.onerror = () => {
+      setProfileForm((prev) => ({ ...prev, profile_image: data.imageUrl }));
+      showNotification('Profile picture saved permanently!');
+      onRefreshData();
+    } catch (err: any) {
+      showNotification(err.message || 'Image upload failed', true);
+    } finally {
       setUploadingImage(false);
-      showNotification('Could not read image file from local device.', true);
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   const handleProfileImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -195,6 +212,130 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (file) processProfilePhotoFile(file);
   };
 
+  // Project Cover / Thumbnail & Screenshot Upload State
+  const projectThumbInputRef = React.useRef<HTMLInputElement | null>(null);
+  const projectScreenshotInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [uploadingProjectThumb, setUploadingProjectThumb] = useState(false);
+  const [uploadingProjectScreenshot, setUploadingProjectScreenshot] = useState(false);
+  const [isDraggingProjectThumb, setIsDraggingProjectThumb] = useState(false);
+  const [showProjectThumbUrl, setShowProjectThumbUrl] = useState(false);
+
+  const DEFAULT_PROJECT_THUMBNAIL =
+    'https://images.unsplash.com/photo-1555066931-4365d14bab8c?auto=format&fit=crop&w=800&q=80';
+
+  const processProjectThumbnailFile = async (file: File) => {
+    if (!file.type.startsWith('image/')) {
+      showNotification('Please select a valid image file (PNG, JPG, WEBP, GIF).', true);
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      showNotification('Image file size must be less than 25MB.', true);
+      return;
+    }
+
+    setUploadingProjectThumb(true);
+    try {
+      const compressed = await compressImageToDataUrl(file, {
+        maxWidth: 1200,
+        maxHeight: 800,
+        maxBytes: 200 * 1024,
+      });
+      setEditingProject((prev) => (prev ? { ...prev, thumbnail_url: compressed } : prev));
+
+      const res = await authenticatedFetch('/api/admin/upload-project-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: compressed,
+          filename: file.name,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to upload project thumbnail');
+
+      setEditingProject((prev) => (prev ? { ...prev, thumbnail_url: data.imageUrl } : prev));
+      showNotification('Project cover picture ready to save!');
+    } catch (err: any) {
+      showNotification(err.message || 'Project image upload failed', true);
+    } finally {
+      setUploadingProjectThumb(false);
+    }
+  };
+
+  const handleProjectThumbChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) processProjectThumbnailFile(file);
+    e.target.value = '';
+  };
+
+  const handleProjectThumbDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingProjectThumb(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) processProjectThumbnailFile(file);
+  };
+
+  const parseScreenshotsGallery = (raw?: string): { url: string; caption: string }[] => {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const handleProjectScreenshotUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setUploadingProjectScreenshot(true);
+    try {
+      const uploadedItems: { url: string; caption: string }[] = [];
+      for (const file of files) {
+        if (!file.type.startsWith('image/')) continue;
+        if (file.size > 25 * 1024 * 1024) {
+          showNotification(`Skipped ${file.name}: exceeds 25MB limit.`, true);
+          continue;
+        }
+        const compressed = await compressImageToDataUrl(file, {
+          maxWidth: 1200,
+          maxHeight: 900,
+          maxBytes: 180 * 1024,
+        });
+        const res = await authenticatedFetch('/api/admin/upload-project-image', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ imageBase64: compressed, filename: file.name }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Failed to upload ${file.name}`);
+        uploadedItems.push({
+          url: data.imageUrl,
+          caption: file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' '),
+        });
+      }
+
+      if (uploadedItems.length > 0) {
+        setEditingProject((prev) => {
+          if (!prev) return prev;
+          const existing = parseScreenshotsGallery(prev.screenshots_gallery);
+          return {
+            ...prev,
+            screenshots_gallery: JSON.stringify([...existing, ...uploadedItems]),
+          };
+        });
+        showNotification(`Uploaded ${uploadedItems.length} project screenshot${uploadedItems.length > 1 ? 's' : ''}!`);
+      }
+    } catch (err: any) {
+      showNotification(err.message || 'Screenshot upload failed', true);
+    } finally {
+      setUploadingProjectScreenshot(false);
+    }
+  };
+
   // Sync profile when portfolioData changes
   useEffect(() => {
     if (portfolioData.profile) {
@@ -208,17 +349,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         whatsapp_number: portfolioData.settings.whatsapp_number,
         hero_headline: portfolioData.settings.hero_headline,
         hero_subheadline: portfolioData.settings.hero_subheadline,
+        ai_assistant_enabled:
+          portfolioData.settings.ai_assistant_enabled !== undefined
+            ? Number(portfolioData.settings.ai_assistant_enabled) === 1
+            : true,
+        ai_assistant_name: portfolioData.settings.ai_assistant_name || 'DevBot',
+        ai_welcome_message:
+          portfolioData.settings.ai_welcome_message ||
+          "Hello! I am Cisse's AI Portfolio Assistant. How can I help you today?",
       }));
     }
   }, [portfolioData]);
 
   // Fetch admin stats when logged in
-  const fetchStats = async (token: string) => {
+  const fetchStats = async () => {
     setStatsLoading(true);
     try {
-      const res = await fetch('/api/admin/stats', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/admin/stats');
       if (res.ok) {
         const data = await res.json();
         setStats(data);
@@ -231,11 +378,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Fetch employer requests
-  const fetchEmployerRequests = async (token: string) => {
+  const fetchEmployerRequests = async () => {
     try {
-      const res = await fetch('/api/admin/employer-requests', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/admin/employer-requests');
       if (res.ok) {
         const data = await res.json();
         setEmployerRequests(data);
@@ -246,11 +391,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Fetch contact messages
-  const fetchContactMessages = async (token: string) => {
+  const fetchContactMessages = async () => {
     try {
-      const res = await fetch('/api/admin/contact-messages', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/admin/contact-messages');
       if (res.ok) {
         const data = await res.json();
         setContactMessages(data);
@@ -261,11 +404,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Fetch CV documents
-  const fetchCVDocuments = async (token: string) => {
+  const fetchCVDocuments = async () => {
     try {
-      const res = await fetch('/api/admin/cv-documents', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/admin/cv-documents');
       if (res.ok) {
         const data = await res.json();
         setCvDocuments(data);
@@ -276,11 +417,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Fetch Social Media links
-  const fetchSocials = async (token: string) => {
+  const fetchSocials = async () => {
     try {
-      const res = await fetch('/api/admin/socials', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await authFetch('/api/admin/socials');
       if (res.ok) {
         const data = await res.json();
         setSocialsList(data);
@@ -291,14 +430,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   useEffect(() => {
-    if (authToken && isOpen) {
-      fetchStats(authToken);
-      fetchEmployerRequests(authToken);
-      fetchContactMessages(authToken);
-      fetchCVDocuments(authToken);
-      fetchSocials(authToken);
+    if (isAuthorizedAdmin && isOpen) {
+      fetchStats();
+      fetchEmployerRequests();
+      fetchContactMessages();
+      fetchCVDocuments();
+      fetchSocials();
     }
-  }, [authToken, isOpen, activeTab]);
+  }, [isAuthorizedAdmin, isOpen, activeTab]);
+
+  useEffect(() => {
+    if (editingExp && activeTab === 'experience') {
+      requestAnimationFrame(() => {
+        expFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+  }, [editingExp?.id, Boolean(editingExp), activeTab]);
 
   if (!isOpen) return null;
 
@@ -312,78 +459,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Handle Login
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // Handle Google Sign-In
+  const handleGoogleSignIn = async () => {
     setLoginError('');
     setLoginLoading(true);
-
     try {
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: usernameInput, password: passwordInput }),
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || 'Invalid credentials');
+      const result = await signInWithGoogle();
+      if (!result.user) {
+        throw new Error('Google sign-in was cancelled.');
       }
-
-      setAuthToken(data.token);
-      localStorage.setItem('dev_admin_token', data.token);
-      fetchStats(data.token);
-      fetchSocials(data.token);
-      showNotification('Administrator authenticated successfully!');
-    } catch (err: any) {
-      setLoginError(err.message || 'Login failed');
-    } finally {
-      setLoginLoading(false);
-    }
-  };
-
-  // 1-Click Quick Login with default credentials
-  const handleQuickLogin = async (usr = 'admin', pwd = 'admin123') => {
-    setUsernameInput(usr);
-    setPasswordInput(pwd);
-    setLoginError('');
-    setLoginLoading(true);
-
-    try {
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: usr, password: pwd }),
-      });
-      const data = await res.json();
-
+      const res = await authFetch('/api/admin/me');
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Invalid credentials');
+        setIsAuthorizedAdmin(false);
+        await logOut();
+        throw new Error(data.error || `Access denied. Please sign in with ${ADMIN_EMAIL}.`);
       }
-
-      setAuthToken(data.token);
-      localStorage.setItem('dev_admin_token', data.token);
-      fetchStats(data.token);
-      fetchSocials(data.token);
-      showNotification('Signed in as Administrator!');
+      setIsAuthorizedAdmin(true);
+      showNotification('Signed in with Google successfully!');
     } catch (err: any) {
-      setLoginError(err.message || 'Login failed');
+      setLoginError(err.message || 'Google sign-in failed.');
     } finally {
       setLoginLoading(false);
     }
   };
 
   const handleLogout = async () => {
-    if (authToken) {
-      try {
-        await fetch('/api/admin/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-      } catch (e) {}
-    }
-    setAuthToken(null);
-    localStorage.removeItem('dev_admin_token');
+    try {
+      await logOut();
+    } catch (e) {}
+    setIsAuthorizedAdmin(false);
+    setFirebaseUser(null);
   };
 
   // Save Profile
@@ -489,9 +595,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         },
         body: JSON.stringify({ is_read: currentRead ? 0 : 1 }),
       });
-      if (authToken) {
-        fetchContactMessages(authToken);
-        fetchStats(authToken);
+      if (isAuthorizedAdmin) {
+        fetchContactMessages();
+        fetchStats();
       }
     } catch (err) {}
   };
@@ -503,8 +609,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         method: 'PUT',
       });
       showNotification('Active CV version updated!');
-      if (authToken) {
-        fetchCVDocuments(authToken);
+      if (isAuthorizedAdmin) {
+        fetchCVDocuments();
       }
       onRefreshData();
     } catch (err) {
@@ -544,9 +650,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       if (!res.ok) throw new Error('Failed to update review status');
       showNotification(`Employer request status marked as "${review_status}".`);
-      if (authToken) {
-        fetchEmployerRequests(authToken);
-        fetchStats(authToken);
+      if (isAuthorizedAdmin) {
+        fetchEmployerRequests();
+        fetchStats();
       }
     } catch (err: any) {
       showNotification(err.message, true);
@@ -583,8 +689,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!res.ok) throw new Error(data.error || 'Failed to save social media profile');
       showNotification(`Social media link "${payload.platform_name}" ${isNew ? 'added' : 'updated'} successfully!`);
       setEditingSocial(null);
-      if (authToken) {
-        fetchSocials(authToken);
+      if (isAuthorizedAdmin) {
+        fetchSocials();
       }
       onRefreshData();
     } catch (err: any) {
@@ -601,8 +707,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to delete social link');
       showNotification('Social media link removed successfully.');
-      if (authToken) {
-        fetchSocials(authToken);
+      if (isAuthorizedAdmin) {
+        fetchSocials();
       }
       onRefreshData();
     } catch (err: any) {
@@ -629,8 +735,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to update status');
       showNotification(`${social.platform_name} visibility ${updatedActive ? 'enabled' : 'hidden'}.`);
-      if (authToken) {
-        fetchSocials(authToken);
+      if (isAuthorizedAdmin) {
+        fetchSocials();
       }
       onRefreshData();
     } catch (err: any) {
@@ -760,23 +866,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Work Experience CRUD Handlers
   const handleSaveExperience = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingExp) return;
+    if (!editingExp || savingExp) return;
 
+    setExpFormError('');
+    const job_title = (editingExp.job_title || '').trim();
+    const company = (editingExp.company || '').trim();
+    const location = (editingExp.location || '').trim();
+    const start_date = (editingExp.start_date || '').trim();
+    const is_current = editingExp.is_current ? 1 : 0;
+    const end_date = is_current ? 'Present' : ((editingExp.end_date || '').trim() || 'Present');
+    const description = (editingExp.description || '').trim();
+    const accomplishments = (editingExp.accomplishments || '').trim();
+    const order_index = Number.isFinite(Number(editingExp.order_index))
+      ? Math.max(0, Math.trunc(Number(editingExp.order_index)))
+      : 0;
+
+    if (!job_title || !company || !start_date || !description) {
+      const msg = 'Please complete Job Title, Company, Start Date, and Role Overview.';
+      setExpFormError(msg);
+      showNotification(msg, true);
+      return;
+    }
+
+    setSavingExp(true);
     try {
       const isNew = !editingExp.id;
       const url = isNew ? '/api/admin/experience' : `/api/admin/experience/${editingExp.id}`;
       const method = isNew ? 'POST' : 'PUT';
 
       const payload = {
-        job_title: editingExp.job_title || '',
-        company: editingExp.company || '',
-        location: editingExp.location || 'Accra, Ghana',
-        start_date: editingExp.start_date || '',
-        end_date: editingExp.is_current ? 'Present' : (editingExp.end_date || 'Present'),
-        is_current: editingExp.is_current ? 1 : 0,
-        description: editingExp.description || '',
-        accomplishments: editingExp.accomplishments || '',
-        order_index: Number(editingExp.order_index) || 0,
+        job_title,
+        company,
+        location,
+        start_date,
+        end_date,
+        is_current,
+        description,
+        accomplishments,
+        order_index,
       };
 
       const res = await authenticatedFetch(url, {
@@ -787,11 +914,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to save work experience');
+      await onRefreshData();
       showNotification(`Experience "${payload.job_title}" ${isNew ? 'created' : 'updated'} successfully!`);
       setEditingExp(null);
-      onRefreshData();
+      setExpFormError('');
     } catch (err: any) {
-      showNotification(err.message, true);
+      const msg = err.message || 'Failed to save work experience';
+      setExpFormError(msg);
+      showNotification(msg, true);
+    } finally {
+      setSavingExp(false);
     }
   };
 
@@ -801,10 +933,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await authenticatedFetch(`/api/admin/experience/${id}`, { method: 'DELETE' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to delete experience');
+      if (editingExp?.id === id) {
+        setEditingExp(null);
+        setExpFormError('');
+      }
+      await onRefreshData();
       showNotification('Work experience entry removed successfully.');
-      onRefreshData();
     } catch (err: any) {
-      showNotification(err.message, true);
+      showNotification(err.message || 'Failed to delete experience', true);
     }
   };
 
@@ -872,7 +1008,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <h2 className="text-base font-bold text-white flex items-center gap-2">
                 DevPortfolio Administration Portal
                 <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-mono">
-                  SQLite / Django MVT Live
+                  PostgreSQL Live
                 </span>
               </h2>
               <p className="text-[11px] text-slate-400">
@@ -882,13 +1018,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {authToken && (
-              <button
-                onClick={handleLogout}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-all flex items-center gap-1.5"
-              >
-                <i className="bi bi-box-arrow-right"></i> Log Out
-              </button>
+            {isAuthorizedAdmin && (
+              <div className="flex items-center gap-2">
+                {firebaseUser?.email && (
+                  <span className="hidden sm:inline text-[11px] text-slate-400 font-mono">
+                    {firebaseUser.email}
+                  </span>
+                )}
+                <button
+                  onClick={handleLogout}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-300 hover:text-white bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  <i className="bi bi-box-arrow-right"></i> Sign Out
+                </button>
+              </div>
             )}
             <button
               onClick={onClose}
@@ -899,84 +1042,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
 
-        {/* NOT LOGGED IN: LOGIN SCREEN */}
-        {!authToken ? (
+        {/* NOT LOGGED IN: GOOGLE SIGN-IN SCREEN */}
+        {!isAuthorizedAdmin ? (
           <div className="flex-1 flex items-center justify-center p-6 bg-slate-950/60">
             <div className="w-full max-w-md p-8 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl space-y-6">
               <div className="text-center space-y-2">
                 <div className="w-14 h-14 rounded-2xl bg-blue-500/10 text-blue-400 border border-blue-500/20 flex items-center justify-center mx-auto text-2xl">
                   <i className="bi bi-shield-lock-fill"></i>
                 </div>
-                <h3 className="text-xl font-bold text-white">Administrator Login</h3>
-                <p className="text-xs text-slate-400">
-                  Authenticate to access portfolio data management and CV request logs.
+                <h3 className="text-xl font-bold text-white">Portfolio Owner Sign-In</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Sign in with your verified Google account to edit projects, profile details, education, CV tracks, and view employer inquiries.
                 </p>
               </div>
 
               {loginError && (
                 <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-300 flex items-center gap-2">
-                  <i className="bi bi-exclamation-circle-fill text-rose-400"></i>
-                  {loginError}
+                  <i className="bi bi-exclamation-circle-fill text-rose-400 shrink-0"></i>
+                  <span>{loginError}</span>
                 </div>
               )}
 
-              <form onSubmit={handleLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Admin Username
-                  </label>
-                  <input
-                    type="text"
-                    value={usernameInput}
-                    onChange={(e) => setUsernameInput(e.target.value)}
-                    required
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                  />
-                </div>
+              <div className="space-y-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  disabled={loginLoading || authChecking}
+                  className="w-full py-3.5 px-4 rounded-xl font-bold text-slate-900 bg-white hover:bg-slate-100 transition-all shadow-lg flex items-center justify-center gap-2.5 cursor-pointer text-sm disabled:opacity-60"
+                >
+                  <i className="bi bi-google text-base text-blue-600"></i>
+                  {authChecking
+                    ? 'Checking session...'
+                    : loginLoading
+                    ? 'Signing in...'
+                    : 'Sign in with Google'}
+                </button>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Password
-                  </label>
-                  <input
-                    type="password"
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    required
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white focus:outline-none focus:border-blue-500"
-                  />
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 mt-1">
-                    <span>Credentials: <code className="text-blue-400">admin</code> / <code className="text-blue-400">admin123</code></span>
-                    <button
-                      type="button"
-                      onClick={() => handleQuickLogin()}
-                      className="text-blue-400 hover:text-blue-300 underline font-semibold cursor-pointer"
-                    >
-                      Fill Credentials
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2 pt-1">
-                  <button
-                    type="submit"
-                    disabled={loginLoading}
-                    className="w-full py-3 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-500 transition-all shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 cursor-pointer text-sm"
-                  >
-                    {loginLoading ? 'Authenticating...' : 'Sign In to Dashboard'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleQuickLogin()}
-                    disabled={loginLoading}
-                    className="w-full py-2.5 rounded-xl font-semibold text-xs text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <i className="bi bi-lightning-charge-fill text-amber-400"></i>
-                    1-Click Admin Quick Sign-In
-                  </button>
-                </div>
-              </form>
+                <p className="text-center text-[11px] text-slate-500">
+                  Authorized owner: <span className="text-slate-300 font-mono">{ADMIN_EMAIL}</span>
+                </p>
+              </div>
             </div>
           </div>
         ) : (
@@ -1058,7 +1163,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }`}
               >
                 <i className="bi bi-clock-history text-sm"></i>
-                Work Experience
+                Work Experience ({portfolioData.experience?.length || 0})
               </button>
 
               <button
@@ -1148,15 +1253,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Main Content Area */}
             <div className="flex-1 bg-slate-900 p-6 overflow-y-auto space-y-6">
               
-              {/* Feedback alerts */}
+              {/* Feedback alerts (sticky so always visible while scrolled) */}
               {actionSuccess && (
-                <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-xs text-emerald-300 flex items-center gap-2">
+                <div className="sticky top-0 z-20 p-3 bg-slate-900/95 backdrop-blur border border-emerald-500/40 shadow-lg rounded-xl text-xs text-emerald-300 flex items-center gap-2">
                   <i className="bi bi-check-circle-fill text-emerald-400"></i>
                   {actionSuccess}
                 </div>
               )}
               {actionError && (
-                <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-300 flex items-center gap-2">
+                <div className="sticky top-0 z-20 p-3 bg-slate-900/95 backdrop-blur border border-rose-500/40 shadow-lg rounded-xl text-xs text-rose-300 flex items-center gap-2">
                   <i className="bi bi-exclamation-triangle-fill text-rose-400"></i>
                   {actionError}
                 </div>
@@ -1706,10 +1811,148 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   {/* Project Edit / Create Modal in Dashboard */}
                   {editingProject && (
-                    <form onSubmit={handleSaveProject} className="p-5 rounded-2xl bg-slate-950 border border-blue-500/50 space-y-3 text-xs">
-                      <h4 className="font-bold text-white text-sm">
-                        {editingProject.id ? 'Edit Project' : 'Create New Project'}
-                      </h4>
+                    <form onSubmit={handleSaveProject} className="p-5 rounded-2xl bg-slate-950 border border-blue-500/50 space-y-4 text-xs">
+                      <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                        <h4 className="font-bold text-white text-sm flex items-center gap-2">
+                          <i className="bi bi-folder-plus text-blue-400"></i>
+                          {editingProject.id ? 'Edit Project' : 'Create New Project'}
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => setEditingProject(null)}
+                          className="text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          <i className="bi bi-x-lg"></i>
+                        </button>
+                      </div>
+
+                      {/* Project Cover / Thumbnail Picture Upload (Picture Upload Based) */}
+                      <div className="p-4 rounded-xl bg-slate-900 border border-slate-700/80 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <h5 className="font-bold text-white text-xs flex items-center gap-1.5">
+                              <i className="bi bi-image-fill text-blue-400"></i>
+                              Project Cover / Thumbnail Picture
+                            </h5>
+                            <p className="text-[11px] text-slate-400 mt-0.5">
+                              Upload a project screenshot or banner directly from your computer or phone.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowProjectThumbUrl((v) => !v)}
+                            className="text-[11px] text-slate-400 hover:text-blue-400 underline cursor-pointer"
+                          >
+                            {showProjectThumbUrl ? 'Hide URL Option' : 'Or Enter URL Manually'}
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+                          {/* Live Thumbnail Preview */}
+                          <div className="sm:col-span-5 flex flex-col items-center">
+                            <div className="w-full aspect-video rounded-xl overflow-hidden border-2 border-blue-500/40 bg-slate-950 shadow-lg relative group">
+                              {editingProject.thumbnail_url ? (
+                                <img
+                                  src={editingProject.thumbnail_url}
+                                  alt="Project Cover Preview"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex flex-col items-center justify-center text-slate-600 gap-1">
+                                  <i className="bi bi-card-image text-3xl"></i>
+                                  <span className="text-[10px]">No picture selected</span>
+                                </div>
+                              )}
+
+                              {uploadingProjectThumb && (
+                                <div className="absolute inset-0 bg-slate-950/80 flex flex-col items-center justify-center gap-1 text-blue-400">
+                                  <i className="bi bi-arrow-repeat animate-spin text-xl"></i>
+                                  <span className="text-[10px] font-bold">Uploading Picture...</span>
+                                </div>
+                              )}
+                            </div>
+                            <div className="w-full flex items-center justify-between mt-1.5 px-0.5">
+                              <span className="text-[10px] text-slate-400 font-medium">Thumbnail Preview</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingProject({ ...editingProject, thumbnail_url: DEFAULT_PROJECT_THUMBNAIL })
+                                }
+                                className="text-[10px] text-slate-400 hover:text-blue-300 underline cursor-pointer"
+                              >
+                                Reset Default
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Drag & Drop Upload Zone */}
+                          <div className="sm:col-span-7">
+                            <input
+                              type="file"
+                              ref={projectThumbInputRef}
+                              accept="image/png,image/jpeg,image/webp,image/gif"
+                              onChange={handleProjectThumbChange}
+                              className="hidden"
+                            />
+
+                            <div
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setIsDraggingProjectThumb(true);
+                              }}
+                              onDragLeave={() => setIsDraggingProjectThumb(false)}
+                              onDrop={handleProjectThumbDrop}
+                              onClick={() => projectThumbInputRef.current?.click()}
+                              className={`border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-all flex flex-col items-center justify-center gap-2 ${
+                                isDraggingProjectThumb
+                                  ? 'border-blue-400 bg-blue-500/10 scale-[1.01]'
+                                  : 'border-slate-700 bg-slate-950/70 hover:border-blue-500 hover:bg-slate-950'
+                              }`}
+                            >
+                              <div className="w-9 h-9 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/20 flex items-center justify-center text-base">
+                                <i className="bi bi-cloud-arrow-up-fill"></i>
+                              </div>
+
+                              <div>
+                                <span className="font-bold text-white text-xs block">
+                                  Click to Upload Project Picture or Drag &amp; Drop
+                                </span>
+                                <span className="text-[11px] text-slate-400 block mt-0.5">
+                                  Supports PNG, JPG, WEBP, GIF (Max 25MB)
+                                </span>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  projectThumbInputRef.current?.click();
+                                }}
+                                disabled={uploadingProjectThumb}
+                                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-blue-600/30 active:scale-95 transition-all cursor-pointer"
+                              >
+                                <i className="bi bi-folder2-open"></i>
+                                {uploadingProjectThumb ? 'Uploading...' : 'Browse Computer / Phone'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        {showProjectThumbUrl && (
+                          <div className="pt-2 border-t border-slate-800 text-xs">
+                            <label className="block font-semibold text-slate-400 mb-1">
+                              Manual Thumbnail Image URL Override:
+                            </label>
+                            <input
+                              type="text"
+                              value={editingProject.thumbnail_url || ''}
+                              onChange={(e) => setEditingProject({ ...editingProject, thumbnail_url: e.target.value })}
+                              placeholder="https://... or /uploads/..."
+                              className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-white"
+                            />
+                          </div>
+                        )}
+                      </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <div>
@@ -1723,17 +1966,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           />
                         </div>
 
-                        <div>
-                          <label className="block font-semibold text-slate-300 mb-1">Status</label>
-                          <select
-                            value={editingProject.status || 'Completed'}
-                            onChange={(e) => setEditingProject({ ...editingProject, status: e.target.value as any })}
-                            className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
-                          >
-                            <option value="Ongoing">Ongoing</option>
-                            <option value="Completed">Completed</option>
-                            <option value="On Hold">On Hold</option>
-                          </select>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-300 mb-1">Category</label>
+                            <select
+                              value={editingProject.category_id || 1}
+                              onChange={(e) =>
+                                setEditingProject({ ...editingProject, category_id: Number(e.target.value) })
+                              }
+                              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                            >
+                              {portfolioData.projectCategories?.map((cat) => (
+                                <option key={cat.id} value={cat.id}>
+                                  {cat.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block font-semibold text-slate-300 mb-1">Status</label>
+                            <select
+                              value={editingProject.status || 'Completed'}
+                              onChange={(e) => setEditingProject({ ...editingProject, status: e.target.value as any })}
+                              className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
+                            >
+                              <option value="Ongoing">Ongoing</option>
+                              <option value="Completed">Completed</option>
+                              <option value="On Hold">On Hold</option>
+                            </select>
+                          </div>
                         </div>
 
                         <div>
@@ -1756,6 +2018,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
                           />
                         </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-6 py-1">
+                        <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(editingProject.is_featured)}
+                            onChange={(e) =>
+                              setEditingProject({ ...editingProject, is_featured: e.target.checked ? 1 : 0 })
+                            }
+                            className="rounded bg-slate-900 text-blue-500 focus:ring-blue-400"
+                          />
+                          Feature Project on Home Portfolio
+                        </label>
                       </div>
 
                       <div>
@@ -1926,6 +2202,73 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             />
                           </div>
                         </div>
+
+                        {/* 11. Screenshots & System Interfaces Upload Gallery */}
+                        <div className="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-200">
+                                11. Screenshots &amp; System Interfaces (Optional)
+                              </label>
+                              <p className="text-[11px] text-slate-400">
+                                Upload additional system screenshots displayed inside the project&apos;s detailed case study.
+                              </p>
+                            </div>
+                            <div>
+                              <input
+                                type="file"
+                                multiple
+                                ref={projectScreenshotInputRef}
+                                accept="image/png,image/jpeg,image/webp,image/gif"
+                                onChange={handleProjectScreenshotUpload}
+                                className="hidden"
+                              />
+                              <button
+                                type="button"
+                                disabled={uploadingProjectScreenshot}
+                                onClick={() => projectScreenshotInputRef.current?.click()}
+                                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white font-semibold text-xs flex items-center gap-1.5 border border-slate-700 transition-all cursor-pointer"
+                              >
+                                <i className={`bi ${uploadingProjectScreenshot ? 'bi-arrow-repeat animate-spin' : 'bi-images'}`}></i>
+                                {uploadingProjectScreenshot ? 'Uploading Screenshots...' : 'Upload Screenshots'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {parseScreenshotsGallery(editingProject.screenshots_gallery).length > 0 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                              {parseScreenshotsGallery(editingProject.screenshots_gallery).map((shot, idx) => (
+                                <div key={idx} className="rounded-xl bg-slate-950 border border-slate-800 overflow-hidden p-2 space-y-2">
+                                  <div className="relative aspect-video rounded-lg overflow-hidden bg-slate-900">
+                                    <img src={shot.url} alt={shot.caption} className="w-full h-full object-cover" />
+                                    <button
+                                      type="button"
+                                      title="Remove screenshot"
+                                      onClick={() => {
+                                        const list = parseScreenshotsGallery(editingProject.screenshots_gallery).filter((_, i) => i !== idx);
+                                        setEditingProject({ ...editingProject, screenshots_gallery: JSON.stringify(list) });
+                                      }}
+                                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-rose-600/90 hover:bg-rose-500 text-white flex items-center justify-center text-xs cursor-pointer"
+                                    >
+                                      <i className="bi bi-x"></i>
+                                    </button>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={shot.caption}
+                                    onChange={(e) => {
+                                      const list = parseScreenshotsGallery(editingProject.screenshots_gallery);
+                                      list[idx] = { ...list[idx], caption: e.target.value };
+                                      setEditingProject({ ...editingProject, screenshots_gallery: JSON.stringify(list) });
+                                    }}
+                                    placeholder="Screenshot caption..."
+                                    className="w-full px-2 py-1 bg-slate-900 border border-slate-800 rounded text-[11px] text-white"
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex justify-end gap-2 pt-2">
@@ -1938,9 +2281,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </button>
                         <button
                           type="submit"
-                          className="px-4 py-1.5 bg-blue-600 text-white font-bold rounded-lg"
+                          disabled={uploadingProjectThumb || uploadingProjectScreenshot}
+                          className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg cursor-pointer"
                         >
-                          Save Project
+                          {uploadingProjectThumb || uploadingProjectScreenshot ? 'Uploading Image...' : 'Save Project'}
                         </button>
                       </div>
                     </form>
@@ -2585,28 +2929,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div>
                       <h3 className="font-bold text-white text-base flex items-center gap-2">
                         <i className="bi bi-clock-history text-blue-400"></i>
-                        Work Experience &amp; Career Milestones Management
+                        Career Path &mdash; Work Experience &amp; Milestones
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Manage professional positions, companies, tenures, job responsibilities, and achievements.
+                        Manage professional positions, companies, tenures, job responsibilities, display order, and achievements.
                       </p>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setExpFormError('');
                         setEditingExp({
                           job_title: '',
                           company: '',
-                          location: 'Accra, Ghana (or Remote)',
-                          start_date: 'Jan 2024',
+                          location: '',
+                          start_date: '',
                           end_date: 'Present',
                           is_current: 1,
                           description: '',
                           accomplishments: '',
                           order_index: (portfolioData.experience?.length || 0) + 1,
-                        })
-                      }
+                        });
+                      }}
                       className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-md shadow-blue-600/30 transition-all cursor-pointer self-start sm:self-auto"
                     >
                       <i className="bi bi-plus-lg"></i> Add Work Experience
@@ -2616,8 +2961,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {/* Add / Edit Experience Form */}
                   {editingExp && (
                     <form
+                      ref={expFormRef}
                       onSubmit={handleSaveExperience}
-                      className="p-5 rounded-2xl bg-slate-950 border border-blue-500/50 shadow-xl space-y-4 text-xs animate-in fade-in duration-200"
+                      className="p-5 rounded-2xl bg-slate-950 border border-blue-500/50 shadow-xl space-y-4 text-xs scroll-mt-4"
                     >
                       <div className="flex items-center justify-between pb-2 border-b border-slate-800">
                         <h4 className="font-bold text-white text-sm flex items-center gap-2">
@@ -2626,12 +2972,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </h4>
                         <button
                           type="button"
-                          onClick={() => setEditingExp(null)}
-                          className="text-slate-400 hover:text-white"
+                          onClick={() => {
+                            setEditingExp(null);
+                            setExpFormError('');
+                          }}
+                          className="text-slate-400 hover:text-white cursor-pointer"
+                          aria-label="Close experience form"
                         >
                           <i className="bi bi-x-lg"></i>
                         </button>
                       </div>
+
+                      {expFormError && (
+                        <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-300 flex items-center gap-2">
+                          <i className="bi bi-exclamation-circle-fill text-rose-400 shrink-0"></i>
+                          <span>{expFormError}</span>
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
@@ -2668,7 +3025,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </label>
                           <input
                             type="text"
-                            placeholder="e.g. Accra, Ghana &bull; Remote"
+                            placeholder="e.g. Accra, Ghana • Remote"
                             value={editingExp.location || ''}
                             onChange={(e) => setEditingExp({ ...editingExp, location: e.target.value })}
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
@@ -2676,7 +3033,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-center">
                         <div>
                           <label className="block font-semibold text-slate-300 mb-1">
                             Start Date <span className="text-rose-400">*</span>
@@ -2684,7 +3041,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <input
                             type="text"
                             required
-                            placeholder="e.g. Jan 2023 or 2022"
+                            placeholder="e.g. 2022-03 or Jan 2023"
                             value={editingExp.start_date || ''}
                             onChange={(e) => setEditingExp({ ...editingExp, start_date: e.target.value })}
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
@@ -2698,10 +3055,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <input
                             type="text"
                             disabled={Boolean(editingExp.is_current)}
-                            placeholder="e.g. Dec 2024 or Present"
+                            placeholder="e.g. 2024-12 or Dec 2024"
                             value={editingExp.is_current ? 'Present' : (editingExp.end_date || '')}
                             onChange={(e) => setEditingExp({ ...editingExp, end_date: e.target.value })}
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white disabled:opacity-50 focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block font-semibold text-slate-300 mb-1">
+                            Display Order
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={editingExp.order_index ?? 0}
+                            onChange={(e) => setEditingExp({ ...editingExp, order_index: Number(e.target.value) })}
+                            className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
                           />
                         </div>
 
@@ -2719,7 +3089,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               }
                               className="w-4 h-4 rounded text-blue-600 bg-slate-900 border-slate-700 focus:ring-blue-500"
                             />
-                            <span>Current Ongoing Employment</span>
+                            <span>Current Role</span>
                           </label>
                         </div>
                       </div>
@@ -2754,16 +3124,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
                         <button
                           type="button"
-                          onClick={() => setEditingExp(null)}
-                          className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
+                          onClick={() => {
+                            setEditingExp(null);
+                            setExpFormError('');
+                          }}
+                          disabled={savingExp}
+                          className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors cursor-pointer disabled:opacity-50"
                         >
                           Cancel
                         </button>
                         <button
                           type="submit"
-                          className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold transition-all shadow-md"
+                          disabled={savingExp}
+                          className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold transition-all shadow-md cursor-pointer disabled:opacity-60 flex items-center gap-1.5"
                         >
-                          {editingExp.id ? 'Save Updates' : 'Add Experience'}
+                          {savingExp && <i className="bi bi-arrow-repeat animate-spin"></i>}
+                          {savingExp
+                            ? 'Saving...'
+                            : editingExp.id
+                            ? 'Save Updates'
+                            : 'Add Experience'}
                         </button>
                       </div>
                     </form>
@@ -2771,6 +3151,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   {/* Experience List in Admin */}
                   <div className="space-y-3">
+                    {(!portfolioData.experience || portfolioData.experience.length === 0) && (
+                      <div className="p-8 rounded-2xl bg-slate-950/60 border border-dashed border-slate-700 text-center space-y-2">
+                        <p className="text-sm font-semibold text-slate-300">No work experience entries yet</p>
+                        <p className="text-xs text-slate-500">Click &ldquo;Add Work Experience&rdquo; above to add your first career milestone.</p>
+                      </div>
+                    )}
                     {portfolioData.experience?.map((exp) => (
                       <div
                         key={exp.id}
@@ -2784,12 +3170,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 Current Role
                               </span>
                             )}
+                            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 text-[10px] font-mono">
+                              Order #{exp.order_index}
+                            </span>
                           </div>
 
-                          <p className="text-xs font-semibold text-blue-400 flex items-center gap-2">
+                          <p className="text-xs font-semibold text-blue-400 flex items-center gap-2 flex-wrap">
                             <span>{exp.company}</span>
-                            <span className="text-slate-600">&bull;</span>
-                            <span className="text-slate-400">{exp.location}</span>
+                            {exp.location && (
+                              <>
+                                <span className="text-slate-600">&bull;</span>
+                                <span className="text-slate-400">{exp.location}</span>
+                              </>
+                            )}
                             <span className="text-slate-600">&bull;</span>
                             <span className="text-slate-400 font-mono">
                               {exp.start_date} &mdash; {exp.is_current ? 'Present' : exp.end_date}
@@ -2810,7 +3203,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="flex items-center gap-2 shrink-0 self-end md:self-start">
                           <button
                             type="button"
-                            onClick={() => setEditingExp(exp)}
+                            onClick={() => {
+                              setExpFormError('');
+                              setEditingExp({ ...exp });
+                            }}
                             className="p-2 rounded-lg bg-slate-900 hover:bg-blue-600 hover:text-white text-slate-300 border border-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                             title="Edit experience"
                           >
@@ -2849,13 +3245,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       type="button"
                       onClick={() =>
                         setEditingEdu({
-                          degree: 'Master of Science (MSc)',
-                          institution: '',
-                          field_of_study: 'Advanced Computer Science',
-                          start_year: '2022',
-                          end_year: '2024',
-                          grade_or_honors: 'Distinction',
-                          description: 'Focus on distributed algorithms, compiler optimization, and high-performance computing.',
+                          degree: 'Bachelor Of Technology In Computer Science (BTech)',
+                          institution: 'Accra Technical University (ATU)',
+                          field_of_study: 'Computer Science & Software Engineering',
+                          start_year: '2024',
+                          end_year: '2026',
+                          grade_or_honors: 'Second Class Honours (Distinction)',
+                          description: 'Specialized in distributed databases, software verification, AI & ML, and high-performance concurrent computing.',
                           order_index: (portfolioData.education?.length || 0) + 1,
                         })
                       }
@@ -2893,7 +3289,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <input
                             type="text"
                             required
-                            placeholder="e.g. Master of Science (MSc) in Software Engineering"
+                            placeholder="e.g. Bachelor Of Technology In Computer Science (BTech)"
                             value={editingEdu.degree || ''}
                             onChange={(e) => setEditingEdu({ ...editingEdu, degree: e.target.value })}
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
@@ -2907,7 +3303,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <input
                             type="text"
                             required
-                            placeholder="e.g. University of Oxford"
+                            placeholder="e.g. Accra Technical University (ATU)"
                             value={editingEdu.institution || ''}
                             onChange={(e) => setEditingEdu({ ...editingEdu, institution: e.target.value })}
                             className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white focus:outline-none focus:border-blue-500"
@@ -3679,16 +4075,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="pt-2 border-t border-slate-800">
-                    <label className="block font-semibold text-slate-300 mb-1">
-                      Change Admin Password (leave blank to keep current)
-                    </label>
-                    <input
-                      type="password"
-                      placeholder="Enter new admin password..."
-                      value={settingsForm.admin_password}
-                      onChange={(e) => setSettingsForm({ ...settingsForm, admin_password: e.target.value })}
-                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-white"
-                    />
+                    <p className="text-xs text-slate-400 flex items-center gap-2">
+                      <i className="bi bi-shield-check text-emerald-400"></i>
+                      Admin access is secured via Google Sign-In ({ADMIN_EMAIL}).
+                    </p>
                   </div>
                 </form>
               )}
